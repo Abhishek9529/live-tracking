@@ -1,0 +1,223 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Live map</title>
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/leaflet@1.9.4/dist/leaflet.css">
+<style>
+  :root {
+    color-scheme: light dark;
+    --bg: #f3f6f4; --card: #ffffff; --text: #16211c; --muted: #5b6962;
+    --line: #d8e0dc; --main: #0b6b4f; --main-text: #ffffff; --bad: #b3261e;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #111614; --card: #1a211e; --text: #e8eeeb; --muted: #9daca5;
+      --line: #2e3833; --main: #4cc79c; --main-text: #06231a; --bad: #ff9a90;
+    }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--text); font: 16px/1.5 system-ui, sans-serif; }
+  .login { max-width: 420px; margin: 0 auto; padding: 32px 16px; }
+  h1 { font-size: 24px; margin: 0 0 4px; }
+  .muted { color: var(--muted); font-size: 14px; margin: 0; }
+  .card { background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 20px; margin: 20px 0; }
+  label { display: block; font-size: 14px; margin-bottom: 14px; }
+  input { display: block; width: 100%; margin-top: 4px; padding: 12px; font: inherit; color: inherit; background: var(--bg); border: 1px solid var(--line); border-radius: 8px; }
+  button { min-height: 44px; padding: 8px 14px; font: inherit; border-radius: 8px; border: 1px solid var(--line); background: transparent; color: inherit; cursor: pointer; }
+  .login button { width: 100%; background: var(--main); border-color: var(--main); color: var(--main-text); font-weight: 600; }
+  button:disabled { opacity: .6; }
+  :focus-visible { outline: 3px solid var(--main); outline-offset: 2px; }
+  .message { color: var(--bad); font-size: 14px; margin: 12px 0 0; }
+  .message:empty { display: none; }
+  #view { display: flex; flex-direction: column; height: 100vh; height: 100dvh; }
+  header { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 10px 16px; background: var(--card); border-bottom: 1px solid var(--line); }
+  #info { flex: 1 1 180px; }
+  #status { font-weight: 600; }
+  #map { flex: 1; min-height: 200px; }
+  [hidden] { display: none !important; }
+</style>
+</head>
+<body>
+<section id="login" class="login" hidden>
+  <h1>Live map</h1>
+  <p class="muted">Log in with the same account you use on the phone.</p>
+  <form id="loginForm" class="card">
+    <label>Email <input id="email" type="email" autocomplete="username" required></label>
+    <label>Password <input id="password" type="password" autocomplete="current-password" required></label>
+    <button id="loginButton">Log in</button>
+    <p id="loginMessage" class="message" role="alert"></p>
+  </form>
+</section>
+
+<section id="view" hidden>
+  <header>
+    <div id="info">
+      <div id="status">Connecting…</div>
+      <p id="detail" class="muted"></p>
+    </div>
+    <button id="followButton" aria-pressed="true">Following</button>
+    <button id="logoutButton">Log out</button>
+  </header>
+  <div id="map"></div>
+</section>
+
+<script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.121.0"></script>
+<script src="https://cdn.jsdelivr.net/npm/leaflet@1.9.4/dist/leaflet.js"></script>
+<script>
+// ---------- Your Supabase project ----------
+const SUPABASE_URL = "https://hsiypeqphvxfrwwfklnv.supabase.co";
+const SUPABASE_KEY = "sb_publishable_QRZKe0epXiIHTYoZl_USJA_XIpnpvgN";
+
+// ---------- Settings you can change ----------
+const ROUTE_POINTS = 1000;         // how many recent points to draw
+const OFFLINE_AFTER_MS = 45000;    // no point for this long = phone not sending
+const NEW_TRIP_AFTER_MS = 300000;  // a 5 minute gap starts a new line
+
+const db = supabase.createClient(SUPABASE_URL, SUPABASE_KEY);
+const $ = id => document.getElementById(id);
+
+let map, marker, route;
+let points = new Map();   // id -> point, so the same point is never drawn twice
+let channel = null;
+let userId = null;
+let connected = false;
+let following = true;
+let loadError = "";
+
+// ---------- Login ----------
+db.auth.onAuthStateChange((event, session) => {
+  const id = session ? session.user.id : null;
+  $("login").hidden = !!id;
+  $("view").hidden = !id;
+  if (id === userId) return;
+  userId = id;
+  // Supabase asks us not to call it directly inside this function.
+  setTimeout(() => id ? openMap() : closeMap(), 0);
+});
+
+$("loginForm").addEventListener("submit", async e => {
+  e.preventDefault();
+  $("loginMessage").textContent = "";
+  $("loginButton").disabled = true;
+  const { error } = await db.auth.signInWithPassword({
+    email: $("email").value.trim(),
+    password: $("password").value
+  });
+  $("loginButton").disabled = false;
+  if (error) $("loginMessage").textContent = error.message;
+  else $("password").value = "";
+});
+
+$("logoutButton").addEventListener("click", () => db.auth.signOut({ scope: "local" }));
+
+// ---------- Map ----------
+function openMap() {
+  if (!map) {
+    map = L.map("map").setView([20.6, 78.9], 4);
+    L.tileLayer("https://tile.openstreetmap.org/{z}/{x}/{y}.png", {
+      maxZoom: 19,
+      attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors'
+    }).addTo(map);
+    route = L.polyline([], { color: "#0b6b4f", weight: 5, opacity: .7 }).addTo(map);
+    map.on("dragstart", () => setFollowing(false));
+  }
+  map.invalidateSize();
+
+  // Realtime: Supabase calls this each time the phone saves a new row.
+  channel = db.channel("my-locations")
+    .on("postgres_changes",
+      { event: "INSERT", schema: "public", table: "locations", filter: "user_id=eq." + userId },
+      change => { addPoints([change.new]); })
+    .subscribe(status => {
+      connected = status === "SUBSCRIBED";
+      if (connected) loadRecent();   // also fills any gap after a lost connection
+      showStatus();
+    });
+}
+
+function closeMap() {
+  if (channel) db.removeChannel(channel);
+  channel = null;
+  connected = false;
+  points.clear();
+  if (marker) { marker.remove(); marker = null; }
+  if (route) route.setLatLngs([]);
+}
+
+async function loadRecent() {
+  const forUser = userId;
+  const { data, error } = await db.from("locations")
+    .select("id, lat, lng, created_at")
+    .order("id", { ascending: false })
+    .limit(ROUTE_POINTS);
+  if (forUser !== userId) return;
+  loadError = error ? error.message : "";
+  if (data) addPoints(data);
+  showStatus();
+}
+
+function addPoints(rows) {
+  if (rows.length === 0) return;
+  const first = !marker;
+  for (const row of rows) points.set(row.id, row);
+  const list = [...points.values()].sort((a, b) => a.id - b.id).slice(-ROUTE_POINTS);
+  points = new Map(list.map(p => [p.id, p]));
+
+  // Split the route into separate trips so a long break is not drawn as a straight line.
+  const trips = [[]];
+  list.forEach((p, i) => {
+    if (i > 0 && new Date(p.created_at) - new Date(list[i - 1].created_at) > NEW_TRIP_AFTER_MS) trips.push([]);
+    trips[trips.length - 1].push([p.lat, p.lng]);
+  });
+  route.setLatLngs(trips);
+
+  const now = list[list.length - 1];
+  if (first) {
+    marker = L.circleMarker([now.lat, now.lng], {
+      radius: 10, color: "#ffffff", weight: 3, fillColor: "#0b6b4f", fillOpacity: 1
+    }).addTo(map);
+    map.setView([now.lat, now.lng], 17);
+  } else {
+    marker.setLatLng([now.lat, now.lng]);
+    if (following) map.panTo([now.lat, now.lng]);
+  }
+  showStatus();
+}
+
+// ---------- Status bar ----------
+function showStatus() {
+  if (!userId) return;
+  const last = [...points.values()].pop();
+  const age = last ? Date.now() - new Date(last.created_at) : null;
+
+  if (!connected) $("status").textContent = "Connecting…";
+  else if (!last) $("status").textContent = "Waiting for the first location";
+  else $("status").textContent = age > OFFLINE_AFTER_MS ? "Phone is not sending" : "Live";
+
+  if (loadError) $("detail").textContent = loadError;
+  else if (last) $("detail").textContent = "Last update " + ago(age);
+  else $("detail").textContent = "Open the share page on your phone and press Start sharing.";
+}
+setInterval(showStatus, 1000);
+
+function ago(ms) {
+  const s = Math.max(0, Math.round(ms / 1000));
+  if (s < 60) return s + " s ago";
+  if (s < 3600) return Math.floor(s / 60) + " min ago";
+  if (s < 86400) return Math.floor(s / 3600) + " h ago";
+  return Math.floor(s / 86400) + " days ago";
+}
+
+function setFollowing(on) {
+  following = on;
+  $("followButton").textContent = on ? "Following" : "Follow";
+  $("followButton").setAttribute("aria-pressed", on);
+  const last = [...points.values()].pop();
+  if (on && last) map.panTo([last.lat, last.lng]);
+}
+$("followButton").addEventListener("click", () => setFollowing(!following));
+</script>
+</body>
+</html>

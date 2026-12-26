@@ -1,0 +1,226 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Share my location</title>
+<style>
+  :root {
+    color-scheme: light dark;
+    --bg: #f3f6f4; --card: #ffffff; --text: #16211c; --muted: #5b6962;
+    --line: #d8e0dc; --main: #0b6b4f; --main-text: #ffffff; --bad: #b3261e;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #111614; --card: #1a211e; --text: #e8eeeb; --muted: #9daca5;
+      --line: #2e3833; --main: #4cc79c; --main-text: #06231a; --bad: #ff9a90;
+    }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; min-height: 100vh; background: var(--bg); color: var(--text); font: 16px/1.5 system-ui, sans-serif; }
+  main { max-width: 420px; margin: 0 auto; padding: 32px 16px; }
+  h1 { font-size: 24px; margin: 0 0 4px; }
+  p { margin: 0 0 16px; }
+  .muted { color: var(--muted); font-size: 14px; }
+  .card { background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 20px; margin: 20px 0; }
+  label { display: block; font-size: 14px; margin-bottom: 14px; }
+  input { display: block; width: 100%; margin-top: 4px; padding: 12px; font: inherit; color: inherit; background: var(--bg); border: 1px solid var(--line); border-radius: 8px; }
+  button { width: 100%; min-height: 48px; padding: 12px; font: inherit; font-weight: 600; border-radius: 8px; border: 1px solid var(--main); background: var(--main); color: var(--main-text); cursor: pointer; }
+  button.plain { background: transparent; color: var(--text); border-color: var(--line); font-weight: 400; }
+  button:disabled { opacity: .6; }
+  :focus-visible { outline: 3px solid var(--main); outline-offset: 2px; }
+  dl { display: grid; grid-template-columns: auto 1fr; gap: 8px 16px; margin: 0 0 20px; }
+  dt { color: var(--muted); }
+  dd { margin: 0; text-align: right; font-variant-numeric: tabular-nums; }
+  .message { color: var(--bad); font-size: 14px; margin: 12px 0 0; }
+  .message:empty { display: none; }
+  a { color: var(--main); }
+  [hidden] { display: none !important; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Share my location</h1>
+  <p class="muted">Open this page on the phone you want to track.</p>
+
+  <form id="loginForm" class="card" hidden>
+    <label>Email <input id="email" type="email" autocomplete="username" required></label>
+    <label>Password <input id="password" type="password" autocomplete="current-password" required></label>
+    <button id="loginButton">Log in</button>
+    <p id="loginMessage" class="message" role="alert"></p>
+  </form>
+
+  <section id="tracker" hidden>
+    <div class="card">
+      <dl>
+        <dt>Status</dt><dd id="status">Stopped</dd>
+        <dt>Accuracy</dt><dd id="accuracy">–</dd>
+        <dt>Points sent</dt><dd id="sent">0</dd>
+        <dt>Waiting to send</dt><dd id="waiting">0</dd>
+        <dt>Last sent</dt><dd id="lastSent">–</dd>
+      </dl>
+      <button id="toggleButton">Start sharing</button>
+      <p id="trackMessage" class="message" role="alert"></p>
+    </div>
+    <p class="muted">Keep this page open and the screen on. The browser stops sharing when the phone locks or you switch to another app.</p>
+    <p><a href="map.html">Open the live map</a></p>
+    <button id="logoutButton" class="plain">Log out</button>
+  </section>
+</main>
+
+<script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.121.0"></script>
+<script>
+// ---------- Your Supabase project ----------
+const SUPABASE_URL = "https://hsiypeqphvxfrwwfklnv.supabase.co";
+const SUPABASE_KEY = "sb_publishable_QRZKe0epXiIHTYoZl_USJA_XIpnpvgN";
+
+// ---------- Settings you can change ----------
+const CHECK_EVERY_MS = 5000;      // look for a new point every 5 seconds
+const MIN_MOVE_METRES = 5;        // save when the phone has moved this far...
+const STILL_EVERY_MS = 15000;     // ...or at least this often when standing still
+
+const db = supabase.createClient(SUPABASE_URL, SUPABASE_KEY);
+const $ = id => document.getElementById(id);
+
+let watchId = null;     // GPS watcher, null when stopped
+let timer = null;
+let latest = null;      // newest GPS reading
+let lastQueued = null;  // last reading we decided to save
+let queue = [];         // points not yet saved in Supabase
+let sending = false;
+let sentCount = 0;
+let wakeLock = null;
+
+// ---------- Login ----------
+db.auth.onAuthStateChange((event, session) => {
+  $("loginForm").hidden = !!session;
+  $("tracker").hidden = !session;
+  if (!session && watchId !== null) stop();
+});
+
+$("loginForm").addEventListener("submit", async e => {
+  e.preventDefault();
+  $("loginMessage").textContent = "";
+  $("loginButton").disabled = true;
+  const { error } = await db.auth.signInWithPassword({
+    email: $("email").value.trim(),
+    password: $("password").value
+  });
+  $("loginButton").disabled = false;
+  if (error) $("loginMessage").textContent = error.message;
+  else $("password").value = "";
+});
+
+$("logoutButton").addEventListener("click", async () => {
+  if (watchId !== null) stop();
+  await flush();
+  queue = [];
+  await db.auth.signOut({ scope: "local" });
+});
+
+// ---------- GPS ----------
+$("toggleButton").addEventListener("click", () => watchId === null ? start() : stop());
+
+function start() {
+  $("trackMessage").textContent = "";
+  if (!window.isSecureContext || !navigator.geolocation) {
+    $("trackMessage").textContent = "GPS needs a page that starts with https://. Open the GitHub Pages address.";
+    return;
+  }
+  latest = null;
+  lastQueued = null;
+  watchId = navigator.geolocation.watchPosition(onPosition, onGpsError, {
+    enableHighAccuracy: true, maximumAge: 0, timeout: 20000
+  });
+  timer = setInterval(tick, CHECK_EVERY_MS);
+  $("toggleButton").textContent = "Stop sharing";
+  $("status").textContent = "Finding GPS…";
+  keepScreenOn();
+}
+
+function stop() {
+  navigator.geolocation.clearWatch(watchId);
+  clearInterval(timer);
+  watchId = null;
+  if (wakeLock) { wakeLock.release(); wakeLock = null; }
+  $("toggleButton").textContent = "Start sharing";
+  $("status").textContent = "Stopped";
+  flush();
+}
+
+function onPosition(position) {
+  latest = {
+    lat: position.coords.latitude,
+    lng: position.coords.longitude,
+    time: Date.now()
+  };
+  $("status").textContent = "Sharing live";
+  $("accuracy").textContent = "± " + Math.round(position.coords.accuracy) + " m";
+  if (!lastQueued) tick();
+}
+
+function onGpsError(error) {
+  if (error.code === error.PERMISSION_DENIED) {
+    stop();
+    $("trackMessage").textContent = "Location is blocked. Allow location for this site in your browser settings, and turn on location on the phone.";
+  } else {
+    $("status").textContent = "Searching for GPS…";
+  }
+}
+
+// Every few seconds: decide whether the newest reading is worth saving, then send.
+function tick() {
+  const isNew = latest && (!lastQueued || latest.time > lastQueued.time);
+  if (isNew) {
+    const worthSaving = !lastQueued
+      || metresBetween(lastQueued, latest) >= MIN_MOVE_METRES
+      || latest.time - lastQueued.time >= STILL_EVERY_MS;
+    if (worthSaving) {
+      queue.push({ lat: latest.lat, lng: latest.lng, created_at: new Date(latest.time).toISOString() });
+      lastQueued = latest;
+    }
+  }
+  flush();
+}
+
+// ---------- Save to Supabase ----------
+// Points stay in the queue until Supabase confirms them, so a lost signal loses nothing
+// while this page stays open.
+async function flush() {
+  $("waiting").textContent = queue.length;
+  if (sending || queue.length === 0) return;
+  sending = true;
+  const batch = queue.slice(0, 500);
+  const { error } = await db.from("locations").insert(batch);
+  sending = false;
+  if (error) {
+    $("trackMessage").textContent = "Not sent yet, trying again: " + error.message;
+    return;
+  }
+  queue = queue.slice(batch.length);
+  sentCount += batch.length;
+  $("trackMessage").textContent = "";
+  $("sent").textContent = sentCount;
+  $("waiting").textContent = queue.length;
+  $("lastSent").textContent = new Date().toLocaleTimeString();
+}
+
+window.addEventListener("online", flush);
+
+// ---------- Helpers ----------
+async function keepScreenOn() {
+  try { wakeLock = await navigator.wakeLock.request("screen"); } catch { /* not supported */ }
+}
+document.addEventListener("visibilitychange", () => {
+  if (document.visibilityState === "visible" && watchId !== null) keepScreenOn();
+});
+
+function metresBetween(a, b) {
+  const rad = d => d * Math.PI / 180;
+  const h = Math.sin(rad(b.lat - a.lat) / 2) ** 2
+    + Math.cos(rad(a.lat)) * Math.cos(rad(b.lat)) * Math.sin(rad(b.lng - a.lng) / 2) ** 2;
+  return 12742000 * Math.asin(Math.sqrt(h));
+}
+</script>
+</body>
+</html>
